@@ -22,7 +22,7 @@ tucsonexperts  https://tucsonexperts.com/                              Tucson Ex
 # comp-helper's healthz is a 200 either way; it is down for us when its volume is unwritable / under 1 GB free
 # (storageOk) or a scheduled job failed or went stale (jobsOk). The route writes these two keys side by side, in
 # this order, so one text checks both without a second request.
-comp-helper    https://comp-helper.zeezey.org/api/healthz              "storageOk":true,"jobsOk":true
+comp-helper    https://cma.tucsonexperts.com/api/healthz                "storageOk":true,"jobsOk":true
 leads-engine   https://deal-machine-leads-gen.zeezey.org/api/healthz   "ok":true
 adtracker      https://re-adtracker.zeezey.org/api/healthz             "ok":true
 invest         https://invest.zeezey.org/api/health                    "ok":true

@@ -87,7 +87,7 @@ const json = (v: unknown) => new Response(JSON.stringify(v), { status: 200 });
 function upAnswer(url: string): Response {
 	if (url.includes("/api/healthcheck")) return json({ pass: true });
 	if (url.includes("/api/lead-health")) return json({ ready: false, routes: { email: false } });
-	if (url.includes("comp-helper.")) return json({ ok: true, storage: "disk", storageOk: true, jobsOk: true, jobs: {} });
+	if (url.includes("comp-helper.") || url.includes("cma.tucsonexperts.com")) return json({ ok: true, storage: "disk", storageOk: true, jobsOk: true, jobs: {} });
 	if (url === "https://divvi.tech/api/health") return json({ status: "ok" });
 	if (url === "https://greencleanconnect.zeezey.org/api/health") return json({ ready: false, database: true, migrated: true });
 	if (url.includes("/api/")) return json({ ok: true });
