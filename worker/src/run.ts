@@ -25,8 +25,12 @@ import {
 	attemptOk,
 	decideAlerts,
 	decideSites,
+	isQuiet,
+	isUrgent,
+	parseRules,
 	parseSites,
 	parseTargets,
+	remindedFrom,
 	siteTargets,
 	withSince,
 	type Alert,
@@ -57,6 +61,8 @@ export interface Env {
 	NTFY_TOKEN?: string;
 	/** Discord webhook, used when ntfy refuses (the one Tower's Unraid notifications post to). */
 	DISCORD_WEBHOOK?: string;
+	/** Optional: a Discord channel of its own for `urgent` targets (rules.txt). Without it they ping on the usual one. */
+	URGENT_DISCORD_WEBHOOK?: string;
 	/**
 	 * The owner's email path (2026-10-03, "just email me if it goes down"): a Healthchecks.io check's ping URL
 	 * (https://hc-ping.com/<uuid>). Every run pings it — plainly when everything is up, `/fail` with the down list when
@@ -204,28 +210,45 @@ async function post(x: Io, channel: string, title: string, url: string, init: Re
  * reached", 0 of 8 accepted on 2026-10-03). An ntfy.sh account token (secret NTFY_TOKEN) gives a per-user quota;
  * until one is set, alerts arrive through Discord (secret DISCORD_WEBHOOK, the channel Tower's own alerts use).
  */
-async function send(x: Io, env: Env, a: { title: string; priority: string; tags: string; body: string }): Promise<boolean> {
+async function send(
+	x: Io,
+	env: Env,
+	a: { title: string; priority: string; tags: string; body: string; kind?: Alert["kind"]; urgent?: boolean },
+): Promise<boolean> {
+	const icon = a.priority === "high" ? "🚨 " : a.tags === "white_check_mark" ? "✅ " : "";
+	// Only an urgent outage pings; its recovery goes to the same channel without one.
+	const ping = !!a.urgent && a.kind !== "back";
+	const discord = (channel: string, url: string) =>
+		post(x, channel, a.title, url, {
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({
+				content: `${ping ? "@everyone " : ""}${icon}**${a.title}**\n${a.body}`.slice(0, 1900),
+				allowed_mentions: { parse: ping ? ["everyone"] : [] },
+			}),
+		});
+	if (a.urgent && env.URGENT_DISCORD_WEBHOOK && (await discord("urgent discord", env.URGENT_DISCORD_WEBHOOK))) return true;
 	const headers: Record<string, string> = { Title: a.title, Priority: a.priority, Tags: a.tags };
 	if (env.NTFY_TOKEN) headers.Authorization = `Bearer ${env.NTFY_TOKEN}`;
 	if (await post(x, "ntfy", a.title, env.ALERT_WEBHOOK, { headers, body: a.body })) return true;
-	if (!env.DISCORD_WEBHOOK) return false;
-	const icon = a.priority === "high" ? "🚨 " : a.tags === "white_check_mark" ? "✅ " : "";
-	return post(x, "discord", a.title, env.DISCORD_WEBHOOK, {
-		headers: { "content-type": "application/json" },
-		body: JSON.stringify({ content: `${icon}**${a.title}**\n${a.body}`.slice(0, 1900), allowed_mentions: { parse: [] } }),
-	});
+	return env.DISCORD_WEBHOOK ? discord("discord", env.DISCORD_WEBHOOK) : false;
 }
 
-/** One Healthchecks ping per run (see Env.HC_URL); Healthchecks itself decides when to email. */
-async function heartbeat(x: Io, env: Env, results: TargetResult[]): Promise<void> {
+/**
+ * One Healthchecks ping per run (see Env.HC_URL); Healthchecks itself decides when to email, and only on a CHANGE: a
+ * target that is down for weeks keeps the check failing, and a second outage then changes nothing, so no email (that
+ * hid the website's outage of 2026-12-21 behind options-desk's). So a quiet target doesn't fail the ping.
+ */
+async function heartbeat(x: Io, env: Env, results: TargetResult[], quiet: string[]): Promise<void> {
 	if (!env.HC_URL?.startsWith("https://hc-ping.com/")) return;
-	const down = results.filter((r) => !r.up && !r.unknown);
+	const down = results.filter((r) => !r.up && !r.unknown && !quiet.includes(r.name));
 	const unknown = results.filter((r) => r.unknown);
 	const url = env.HC_URL.replace(/\/+$/, "") + (down.length ? "/fail" : "");
-	const skipped = unknown.length ? ` Not checked this run: ${unknown.map((r) => r.name).join(", ")}.` : "";
+	const skipped =
+		(unknown.length ? ` Not checked this run: ${unknown.map((r) => r.name).join(", ")}.` : "") +
+		(quiet.length ? ` Down, but quiet in rules.txt: ${quiet.join(", ")}.` : "");
 	const body = down.length
 		? `Not answering: ${down.map((r) => `${r.name} (${r.url}) ${r.why}`).join("; ")}. If everything is down at once, the house (power/internet) or Tower is the likely cause.${skipped}`
-		: `All ${results.length - unknown.length} checked are up.${skipped}`;
+		: `All ${results.length - unknown.length - quiet.length} others checked are up.${skipped}`;
 	try {
 		const r = await x.net(url, { method: "POST", body: body.slice(0, 9000), signal: AbortSignal.timeout(TIMEOUT_MS) });
 		x.log(`healthchecks ${down.length ? "fail" : "ok"} ping: HTTP ${r.status}`);
@@ -257,7 +280,7 @@ async function loadState(kv: Kv): Promise<{ state: State | null; readFailed: boo
 	}
 }
 
-export async function run(env: Env, targetsTxt: string, deps: Deps): Promise<State> {
+export async function run(env: Env, targetsTxt: string, deps: Deps, rulesTxt = ""): Promise<State> {
 	const started = Date.now();
 	// KV calls are kept out of the fetch budget up front (see logic.ts KV_OPS).
 	const budget = new Budget(SUBREQUEST_LIMIT - KV_OPS);
@@ -282,7 +305,10 @@ export async function run(env: Env, targetsTxt: string, deps: Deps): Promise<Sta
 	const listed = decideSites(answer, prev?.sites ?? [], prev?.sitesPending ?? null, Date.now());
 	const fixed = parseTargets(targetsTxt);
 	const targets = [...fixed, ...siteTargets(listed.sites)];
-	const reserve = alertReserve({ discord: !!env.DISCORD_WEBHOOK, heartbeat: !!env.HC_URL?.startsWith("https://hc-ping.com/") });
+	const rules = parseRules(rulesTxt);
+	for (const line of rules.bad) x.log(`rules.txt: can't read "${line}"; ignored`);
+	const listings = new Set([...listed.sites, ...(prev?.sites ?? [])]);
+	const reserve = alertReserve({ discord: !!env.DISCORD_WEBHOOK, urgent: !!env.URGENT_DISCORD_WEBHOOK, heartbeat: !!env.HC_URL?.startsWith("https://hc-ping.com/") });
 	const checked = await checkAll(x, targets, budget, reserve, deps.sleep);
 	// The listing list itself is a pseudo-target: down while /__sites can't be read or can't be believed.
 	const listResult = { name: SITES_TARGET, url: SITES_URL, up: listed.source === "live", why: listed.note };
@@ -296,17 +322,23 @@ export async function run(env: Env, targetsTxt: string, deps: Deps): Promise<Sta
 	// Alerts first, now that the failures are known: they have budget kept for them, and nothing else goes before.
 	const down = results.filter((r) => !r.up && !r.unknown).map((r) => r.name);
 	const unknown = results.filter((r) => r.unknown).map((r) => r.name);
-	const alerts = decideAlerts(down, prev?.told ?? [], prev?.remindedAt ?? null, Date.now(), {
+	const quietNow = (n: string) => isQuiet(rules, n, listings, started);
+	const quiet = down.filter(quietNow);
+	const reminded = remindedFrom(prev);
+	const alerts = decideAlerts(down, prev?.told ?? [], reminded, Date.now(), {
 		unknown,
 		checked: results.map((r) => r.name),
+		urgent: (n) => isUrgent(rules, n, listings),
+		quiet: quietNow,
+		since: Object.fromEntries(results.map((r) => [r.name, r.since])),
 	});
 	// "Not answering: live-listings" alone would hide that it DID answer, with a list that can't be believed.
 	for (const a of alerts) if (a.kind !== "back" && a.names.includes(SITES_TARGET) && listed.note) a.body += ` (${SITES_TARGET}: ${listed.note}.)`;
 	const sent: Alert[] = [];
 	for (const a of alerts) if (await send(x, env, a)) sent.push(a);
-	const next = afterAlerts(prev?.told ?? [], prev?.remindedAt ?? null, sent, down, now);
+	const next = afterAlerts(prev?.told ?? [], reminded, sent, now);
 
-	await heartbeat(x, env, results);
+	await heartbeat(x, env, results, quiet);
 
 	const state: State = {
 		v: 1,
@@ -319,7 +351,8 @@ export async function run(env: Env, targetsTxt: string, deps: Deps): Promise<Sta
 		subrequests: budget.used + KV_OPS,
 		targets: results,
 		told: next.told,
-		remindedAt: next.remindedAt,
+		reminded: next.reminded,
+		quiet,
 	};
 	if (!readFailed) {
 		await env.STATE.put("state", JSON.stringify(state)).catch((e) => x.log(`KV: state NOT saved: ${e}`));
@@ -328,7 +361,7 @@ export async function run(env: Env, targetsTxt: string, deps: Deps): Promise<Sta
 		const word = r.up ? "up     " : r.unknown ? "unknown" : "DOWN   ";
 		x.log(`${word}  ${r.name}${r.up ? "" : `  (${r.url})  ${r.why}`}`);
 	}
-	for (const a of alerts) x.log(`alert ${a.kind}: ${sent.includes(a) ? "sent" : "NOT sent"}`);
+	for (const a of alerts) x.log(`alert ${a.urgent ? "urgent " : ""}${a.kind}: ${sent.includes(a) ? "sent" : "NOT sent"}`);
 	x.log(`subrequests: ${budget.used} fetches + up to ${KV_OPS} KV calls, of ${SUBREQUEST_LIMIT}`);
 	return state;
 }
@@ -347,5 +380,6 @@ export function statusBody(s: State | null): Record<string, unknown> {
 		allUp: s.targets.every((t) => t.up),
 		targets: s.targets,
 		alerted: s.told,
+		quiet: s.quiet ?? [],
 	};
 }

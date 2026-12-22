@@ -3,7 +3,10 @@
 
 export const DOMAIN = "tucsonexperts.com";
 export const SITES_URL = `https://sites.${DOMAIN}/__sites`;
+/** Still-down reminders: hourly for a target's first day down, then daily, so an old outage can't bury a new one. */
 export const REMIND_EVERY_MS = 60 * 60_000;
+export const FIRST_DAY_MS = 24 * 60 * 60_000;
+export const REMIND_LATER_MS = 24 * 60 * 60_000;
 /** The listing list itself, as a pseudo-target: down while /__sites can't be read or its answer can't be trusted. */
 export const SITES_TARGET = "live-listings";
 /** A suspicious /__sites answer (see decideSites) is accepted once it has held, unchanged, this long. */
@@ -17,8 +20,10 @@ export const SITES_CONFIRM_MS = 60 * 60_000;
  */
 export const SUBREQUEST_LIMIT = 50;
 export const KV_OPS = 4;
-/** decideAlerts sends at most two alerts in a run: down or still-down, plus back-up. */
-export const MAX_ALERTS_PER_RUN = 2;
+/** decideAlerts sends at most three alerts in a run: down or still-down, urgent and ordinary, plus back-up. */
+export const MAX_ALERTS_PER_RUN = 3;
+/** Of those, how many can go to the urgent channel first (urgent down / still-down, and back-up). */
+export const MAX_URGENT_PER_RUN = 2;
 
 export interface Target {
 	name: string;
@@ -69,8 +74,12 @@ export interface State {
 	targets: TargetResult[];
 	/** The names the phone was last told are down: the alert diff runs against this, not the last check. */
 	told: string[];
-	/** When the last down / still-down alert went out (ISO), null while everything is up. */
-	remindedAt: string | null;
+	/** When the last down / still-down alert naming each told target went out (ISO). */
+	reminded?: Record<string, string>;
+	/** Until 2026-12-21 there was one clock for everything; read once to carry it over (see remindedFrom). */
+	remindedAt?: string | null;
+	/** Down, but quiet in rules.txt this run: not alerted on. */
+	quiet?: string[];
 }
 
 /** Counts subrequests and refuses the one past the limit, so a run can never go over it. */
@@ -91,8 +100,46 @@ export class Budget {
 }
 
 /** Fetches kept back for the alerts and the Healthchecks ping, so the checks can never spend them. */
-export function alertReserve(opts: { discord: boolean; heartbeat: boolean }): number {
-	return MAX_ALERTS_PER_RUN * (opts.discord ? 2 : 1) + (opts.heartbeat ? 1 : 0);
+export function alertReserve(opts: { discord: boolean; heartbeat: boolean; urgent?: boolean }): number {
+	return MAX_ALERTS_PER_RUN * (opts.discord ? 2 : 1) + (opts.urgent ? MAX_URGENT_PER_RUN : 0) + (opts.heartbeat ? 1 : 0);
+}
+
+export interface Rules {
+	urgent: Set<string>;
+	/** Name → when its quiet time ends (ms). */
+	quiet: Map<string, number>;
+	/** Lines that could not be read. A bad line is never a reason to stay silent, so it is only logged. */
+	bad: string[];
+}
+
+export const NO_RULES: Rules = { urgent: new Set(), quiet: new Map(), bad: [] };
+
+/** rules.txt (its header has the format). A quiet line needs a real date: without one it does nothing. */
+export function parseRules(text: string): Rules {
+	const rules: Rules = { urgent: new Set(), quiet: new Map(), bad: [] };
+	for (const raw of text.split(/\r?\n/)) {
+		const line = raw.trim();
+		if (!line || line.startsWith("#")) continue;
+		const [word, name, date] = line.split(/\s+/);
+		// Midnight in Phoenix (UTC-7 all year) at the start of that date.
+		const until = /^\d{4}-\d{2}-\d{2}$/.test(date ?? "") ? Date.parse(`${date}T07:00:00Z`) : NaN;
+		if (word === "urgent" && name) rules.urgent.add(name);
+		else if (word === "quiet" && name && !Number.isNaN(until)) rules.quiet.set(name, until);
+		else rules.bad.push(line);
+	}
+	return rules;
+}
+
+/** `listings` in rules.txt covers every live listing and the listing list itself. */
+const covers = (has: (name: string) => boolean, name: string, listings: Set<string>) =>
+	has(name) || (has("listings") && (name === SITES_TARGET || listings.has(name)));
+
+export function isUrgent(rules: Rules, name: string, listings: Set<string>): boolean {
+	return covers((n) => rules.urgent.has(n), name, listings);
+}
+
+export function isQuiet(rules: Rules, name: string, listings: Set<string>, now: number): boolean {
+	return covers((n) => (rules.quiet.get(n) ?? 0) > now, name, listings);
 }
 
 /** targets.txt: `<name> <url> <text the page must contain>`, `#` comments, blank lines ignored. */
@@ -200,14 +247,18 @@ export interface Alert {
 	tags: string;
 	body: string;
 	names: string[];
+	/** Pings everyone, on the urgent channel when there is one. */
+	urgent: boolean;
 }
 
 const SOURCE = "(Cloudflare monitor, every 5 min)";
 
 /**
- * What to send this run, same rules as the GitHub workflow: on CHANGE (went down / came back) plus an hourly
- * reminder while anything stays down. `told` is what the phone already knows, so an alert that fails to send is
- * simply sent again next run (the caller only moves `told` for alerts that went out).
+ * What to send this run: on CHANGE (went down / came back), plus a reminder for each target that stays down, hourly
+ * on its first day and daily after that. `told` is what the phone already knows, so an alert that fails to send is
+ * simply sent again next run (the caller only moves `told` for alerts that went out). Urgent targets get a message of
+ * their own. A quiet target (rules.txt) is not alerted on while it is down; if the phone knew it was down, its
+ * recovery is still told.
  *
  * `unknown`: names not checked this run -- not "back up", whatever the phone was told stands. `checked`: every
  * name this run looked at; a told name that is no longer among them (a listing taken off the live list) is
@@ -216,28 +267,58 @@ const SOURCE = "(Cloudflare monitor, every 5 min)";
 export function decideAlerts(
 	down: string[],
 	told: string[],
-	remindedAt: string | null,
+	reminded: Record<string, string>,
 	now: number,
-	opts: { unknown?: string[]; checked?: string[] } = {},
+	opts: {
+		unknown?: string[];
+		checked?: string[];
+		urgent?: (name: string) => boolean;
+		quiet?: (name: string) => boolean;
+		/** When each target went down (ISO); one that is missing counts as on its first day. */
+		since?: Record<string, string>;
+	} = {},
 ): Alert[] {
+	const urgent = opts.urgent ?? (() => false);
+	const quiet = opts.quiet ?? (() => false);
 	const isDown = new Set(down);
 	const knew = new Set(told);
 	const notChecked = new Set(opts.unknown ?? []);
 	const checked = opts.checked ? new Set(opts.checked) : null;
-	const went = down.filter((n) => !knew.has(n));
+	const went = down.filter((n) => !knew.has(n) && !quiet(n));
+	const due = down.filter((n) => {
+		if (!knew.has(n) || quiet(n)) return false;
+		const downFor = opts.since?.[n] ? now - Date.parse(opts.since[n]) : 0;
+		const every = downFor < FIRST_DAY_MS ? REMIND_EVERY_MS : REMIND_LATER_MS;
+		return now - (reminded[n] ? Date.parse(reminded[n]) : 0) >= every;
+	});
 	const back = told.filter((n) => !isDown.has(n) && !notChecked.has(n));
 	const recovered = back.filter((n) => !checked || checked.has(n));
 	const gone = back.filter((n) => checked && !checked.has(n));
 	const out: Alert[] = [];
-	if (went.length) {
-		out.push({
-			kind: "down",
-			title: "Home sites DOWN",
-			priority: "high",
-			tags: "rotating_light",
-			body: `Not answering: ${went.join(", ")}. If everything is down at once, the house (power/internet) or Tower is the likely cause. ${SOURCE}`,
-			names: went,
-		});
+	for (const loud of [true, false]) {
+		const fresh = went.filter((n) => urgent(n) === loud);
+		const old = due.filter((n) => urgent(n) === loud);
+		if (fresh.length) {
+			out.push({
+				kind: "down",
+				title: loud ? "URGENT: sites DOWN" : "Home sites DOWN",
+				priority: "high",
+				tags: "rotating_light",
+				body: `Not answering: ${fresh.join(", ")}. If everything is down at once, the house (power/internet) or Tower is the likely cause. ${SOURCE}`,
+				names: fresh,
+				urgent: loud,
+			});
+		} else if (old.length) {
+			out.push({
+				kind: "still",
+				title: loud ? "URGENT: still down" : "Still down",
+				priority: "high",
+				tags: "warning",
+				body: `Still not answering: ${old.join(", ")} ${SOURCE}`,
+				names: old,
+				urgent: loud,
+			});
+		}
 	}
 	if (back.length) {
 		const said = [
@@ -251,42 +332,38 @@ export function decideAlerts(
 			tags: "white_check_mark",
 			body: `${said.filter(Boolean).join(" ")} ${SOURCE}`,
 			names: back,
-		});
-	}
-	const last = remindedAt ? Date.parse(remindedAt) : 0;
-	if (!went.length && down.length && now - last >= REMIND_EVERY_MS) {
-		out.push({
-			kind: "still",
-			title: "Still down",
-			priority: "high",
-			tags: "warning",
-			body: `Still not answering: ${down.join(", ")} ${SOURCE}`,
-			names: down,
+			urgent: back.some(urgent),
 		});
 	}
 	return out;
 }
 
-/** Apply the alerts that were actually delivered to `told` / `remindedAt`. */
+/** Each told target's last reminder; a state from before 2026-12-21 had one clock for all of them. */
+export function remindedFrom(state: Pick<State, "told" | "reminded" | "remindedAt"> | null): Record<string, string> {
+	if (state?.reminded) return state.reminded;
+	const at = state?.remindedAt;
+	return at ? Object.fromEntries((state?.told ?? []).map((n) => [n, at])) : {};
+}
+
+/** Apply the alerts that were actually delivered to `told` / `reminded`. */
 export function afterAlerts(
 	told: string[],
-	remindedAt: string | null,
+	reminded: Record<string, string>,
 	sent: Alert[],
-	down: string[],
 	nowIso: string,
-): { told: string[]; remindedAt: string | null } {
+): { told: string[]; reminded: Record<string, string> } {
 	const next = new Set(told);
-	let reminded = remindedAt;
+	const clocks = { ...reminded };
 	for (const a of sent) {
-		if (a.kind === "down") {
-			for (const n of a.names) next.add(n);
-			reminded = nowIso;
-		} else if (a.kind === "back") {
-			for (const n of a.names) next.delete(n);
-		} else {
-			reminded = nowIso;
+		for (const n of a.names) {
+			if (a.kind === "back") {
+				next.delete(n);
+				delete clocks[n];
+			} else {
+				next.add(n);
+				clocks[n] = nowIso;
+			}
 		}
 	}
-	if (!down.length && !next.size) reminded = null;
-	return { told: [...next].sort(), remindedAt: reminded };
+	return { told: [...next].sort(), reminded: clocks };
 }

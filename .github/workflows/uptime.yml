@@ -48,14 +48,17 @@ jobs:
           ALERT_WEBHOOK: ${{ secrets.ALERT_WEBHOOK }}
         run: |
           touch status.txt unknown.txt
-          sort -u down.txt > now.txt
+          # Quiet targets (rules.txt, until their date) keep their last state too: no down alert, no reminder.
+          { awk -v today="$(date -u +%F)" '$1 == "quiet" && $3 ~ /^[0-9]+-[0-9]+-[0-9]+$/ && today < $3 {print $2}' rules.txt 2>/dev/null || true; } | sort -u > quiet.txt
+          cat quiet.txt >> unknown.txt
+          sort -u down.txt | comm -23 - quiet.txt > now.txt
           sort -u status.txt > was.txt
           # A target that could not be checked this run (unknown.txt: DuckDNS didn't resolve, or Cloudflare
           # challenged the runner) keeps its last state: one that was down is neither "back up" nor down afresh.
           sort -u unknown.txt | comm -12 - was.txt | sort -u - now.txt -o now.txt
           went_down=$(comm -13 was.txt now.txt | paste -sd ', ')
           came_back=$(comm -23 was.txt now.txt | paste -sd ', ')
-          still=$(paste -sd ', ' now.txt)
+          still=$(comm -23 now.txt quiet.txt | paste -sd ', ')
           send() { curl -fsS -H "Title: $1" -H "Priority: $2" -H "Tags: $3" -d "$4" "$ALERT_WEBHOOK" >/dev/null || { echo "alert failed: $1"; return 1; }; }
 
           # status.txt is what the phone has been TOLD is down, so an alert that fails to send is sent again next

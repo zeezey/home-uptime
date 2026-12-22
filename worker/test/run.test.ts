@@ -77,7 +77,7 @@ function world(answer: (url: string, method: string, nth: number) => Response | 
 const slugs = (n: number) => Array.from({ length: n }, (_, i) => `${1000 + i}-n-test-street`);
 
 function prevState(sites: string[], told: string[] = []): string {
-	const s: State = { v: 1, checkedAt: "2026-10-10T15:55:00.000Z", ms: 0, sitesSource: "live", sites, targets: [], told, remindedAt: null };
+	const s: State = { v: 1, checkedAt: "2026-10-10T15:55:00.000Z", ms: 0, sitesSource: "live", sites, targets: [], told, reminded: {} };
 	return JSON.stringify(s);
 }
 
@@ -112,6 +112,90 @@ function worstCase(listings: number) {
 	);
 	return w;
 }
+
+const URGENT = "https://chat.example/urgent";
+
+/** One target down (or more), everything else up, ntfy refusing as it does for a Worker. */
+function oneDown(hosts: string[], kvState: string, urgentOk = true) {
+	return world(
+		(url, method) => {
+			if (url === SITES_URL) return json({ sites: [] });
+			if (url.startsWith(NTFY)) return html("quota", 429);
+			if (url === URGENT) return new Response(null, { status: urgentOk ? 204 : 404 });
+			if (method === "POST") return html("ok");
+			if (hosts.some((h) => url.startsWith(h))) return html("Payment required", 402);
+			return upAnswer(url);
+		},
+		{ state: kvState },
+	);
+}
+const SHOP = "https://shop.example.com";
+const LAUNCH = "https://launcher.example.org";
+
+test("an urgent outage pings everyone on the urgent channel, and only there", async () => {
+	const w = oneDown([SHOP], prevState([]));
+	w.env.URGENT_DISCORD_WEBHOOK = URGENT;
+	const state = await run(w.env, SMALL_TARGETS, w.deps, "urgent shop\n");
+	const sent = JSON.parse(w.posts(URGENT)[0].body);
+	assert.match(sent.content, /^@everyone .*URGENT: sites DOWN/);
+	assert.deepEqual(sent.allowed_mentions, { parse: ["everyone"] });
+	assert.deepEqual([w.posts(NTFY).length, w.posts(CHAT).length], [0, 0]);
+	assert.deepEqual(state.told, ["shop"]);
+});
+
+test("an urgent alert still arrives, with its ping, when the urgent channel refuses or isn't set", async () => {
+	for (const hook of [URGENT, undefined]) {
+		const w = oneDown([SHOP], prevState([]), false);
+		w.env.URGENT_DISCORD_WEBHOOK = hook;
+		const state = await run(w.env, SMALL_TARGETS, w.deps, "urgent shop\n");
+		assert.match(JSON.parse(w.posts(CHAT)[0].body).content, /^@everyone /);
+		assert.deepEqual(state.told, ["shop"]);
+	}
+});
+
+test("an ordinary outage pings nobody", async () => {
+	const w = oneDown([SHOP], prevState([]));
+	w.env.URGENT_DISCORD_WEBHOOK = URGENT;
+	await run(w.env, SMALL_TARGETS, w.deps, "urgent launcher\n");
+	assert.equal(w.posts(URGENT).length, 0);
+	const sent = JSON.parse(w.posts(CHAT)[0].body);
+	assert.doesNotMatch(sent.content, /@everyone/);
+	assert.deepEqual(sent.allowed_mentions, { parse: [] });
+});
+
+test("a quiet target sends nothing and doesn't fail the Healthchecks ping, so a second outage still changes it", async () => {
+	const rules = "quiet shop 2999-01-01 known\n";
+	const w = oneDown([SHOP], prevState([]));
+	const state = await run(w.env, SMALL_TARGETS, w.deps, rules);
+	assert.deepEqual([w.posts(NTFY).length, w.posts(CHAT).length], [0, 0]);
+	assert.equal(w.posts(HC)[0].url, HC);
+	assert.match(w.posts(HC)[0].body, /quiet in rules\.txt: shop/);
+	assert.deepEqual(statusBody(state).quiet, ["shop"]);
+	assert.equal(statusBody(state).allUp, false, "/status still tells the truth");
+
+	const w2 = oneDown([SHOP, LAUNCH], JSON.stringify(state));
+	await run(w2.env, SMALL_TARGETS, w2.deps, rules);
+	assert.equal(w2.posts(HC)[0].url, `${HC}/fail`);
+	assert.match(JSON.parse(w2.posts(CHAT)[0].body).content, /Not answering: launcher\./);
+});
+
+test("worst case with the urgent channel set but refusing: still inside the budget, every alert delivered", async () => {
+	const w = worstCase(5);
+	w.env.URGENT_DISCORD_WEBHOOK = URGENT;
+	const plain = w.deps.fetch;
+	w.deps.fetch = async (url, init) => {
+		const r = await plain(url, init);
+		return url === URGENT ? html("gone", 404) : r;
+	};
+	const state = await run(w.env, REAL_TARGETS, w.deps, "urgent tucsonexperts\nurgent listings\n");
+	assert.ok(w.subrequests() <= SUBREQUEST_LIMIT, `${w.subrequests()} subrequests`);
+	const chat = w.posts(CHAT).map((c) => JSON.parse(c.body).content as string);
+	assert.equal(chat.length, 4, chat.join("\n"));
+	assert.match(chat[1], /URGENT: sites DOWN[^]*tucsonexperts/);
+	assert.match(chat[2], /\*\*Home sites DOWN[^]*launcher/);
+	assert.match(chat[3], /retired-listing/);
+	assert.equal(state.targets.filter((t) => t.unknown).length, 0);
+});
 
 for (const listings of [5, 40]) {
 	test(`worst case with ${listings} listings: at most ${SUBREQUEST_LIMIT} subrequests, and the DOWN alert still goes out`, async () => {

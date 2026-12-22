@@ -3,7 +3,10 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import {
+	FIRST_DAY_MS,
 	MAX_ALERTS_PER_RUN,
+	MAX_URGENT_PER_RUN,
+	REMIND_LATER_MS,
 	REMIND_EVERY_MS,
 	SITES_CONFIRM_MS,
 	Budget,
@@ -12,7 +15,11 @@ import {
 	attemptOk,
 	decideAlerts,
 	decideSites,
+	isQuiet,
+	isUrgent,
+	parseRules,
 	parseSites,
+	remindedFrom,
 	parseTargets,
 	siteTargets,
 	suspiciousSites,
@@ -129,6 +136,7 @@ test("the budget refuses the subrequest past its limit; the alerts' share is kep
 	assert.deepEqual([b.used, b.left()], [3, 0]);
 	assert.equal(alertReserve({ discord: true, heartbeat: true }), MAX_ALERTS_PER_RUN * 2 + 1);
 	assert.equal(alertReserve({ discord: false, heartbeat: false }), MAX_ALERTS_PER_RUN);
+	assert.equal(alertReserve({ discord: true, heartbeat: true, urgent: true }), MAX_ALERTS_PER_RUN * 2 + MAX_URGENT_PER_RUN + 1);
 });
 
 test("a listing must answer 200 with its page shell", () => {
@@ -165,11 +173,11 @@ const NOW = Date.parse("2026-10-03T16:00:00Z");
 const iso = (ms: number) => new Date(ms).toISOString();
 
 test("all up and nothing told: silence", () => {
-	assert.deepEqual(decideAlerts([], [], null, NOW), []);
+	assert.deepEqual(decideAlerts([], [], {}, NOW), []);
 });
 
 test("went down: one DOWN alert naming only the new ones", () => {
-	const a = decideAlerts(["a", "b"], ["a"], iso(NOW - 10 * 60_000), NOW);
+	const a = decideAlerts(["a", "b"], ["a"], { a: iso(NOW - 10 * 60_000) }, NOW);
 	assert.equal(a.length, 1);
 	assert.equal(a[0].kind, "down");
 	assert.deepEqual(a[0].names, ["b"]);
@@ -178,51 +186,107 @@ test("went down: one DOWN alert naming only the new ones", () => {
 });
 
 test("came back: one recovered alert", () => {
-	const a = decideAlerts([], ["a"], iso(NOW - 10 * 60_000), NOW);
+	const a = decideAlerts([], ["a"], { a: iso(NOW - 10 * 60_000) }, NOW);
 	assert.deepEqual(a.map((x) => x.kind), ["back"]);
 	assert.deepEqual(a[0].names, ["a"]);
 });
 
 test("still down: a reminder only once an hour has passed since the last one", () => {
-	assert.deepEqual(decideAlerts(["a"], ["a"], iso(NOW - 30 * 60_000), NOW), []);
-	const a = decideAlerts(["a"], ["a"], iso(NOW - REMIND_EVERY_MS), NOW);
+	assert.deepEqual(decideAlerts(["a"], ["a"], { a: iso(NOW - 30 * 60_000) }, NOW), []);
+	const a = decideAlerts(["a"], ["a"], { a: iso(NOW - REMIND_EVERY_MS) }, NOW);
 	assert.deepEqual(a.map((x) => x.kind), ["still"]);
 });
 
 test("no reminder in a run that already sent a DOWN alert", () => {
-	const a = decideAlerts(["a", "b"], ["a"], iso(NOW - 2 * REMIND_EVERY_MS), NOW);
+	const a = decideAlerts(["a", "b"], ["a"], { a: iso(NOW - 2 * REMIND_EVERY_MS) }, NOW);
 	assert.deepEqual(a.map((x) => x.kind), ["down"]);
 });
 
 test("an alert that failed to send leaves told alone, so the next run sends it again", () => {
-	const alerts = decideAlerts(["a"], [], null, NOW);
-	const nothingSent = afterAlerts([], null, [], ["a"], iso(NOW));
-	assert.deepEqual(nothingSent, { told: [], remindedAt: null });
-	assert.deepEqual(decideAlerts(["a"], nothingSent.told, nothingSent.remindedAt, NOW + 5 * 60_000).map((x) => x.kind), [
+	const alerts = decideAlerts(["a"], [], {}, NOW);
+	const nothingSent = afterAlerts([], {}, [], iso(NOW));
+	assert.deepEqual(nothingSent, { told: [], reminded: {} });
+	assert.deepEqual(decideAlerts(["a"], nothingSent.told, nothingSent.reminded, NOW + 5 * 60_000).map((x) => x.kind), [
 		"down",
 	]);
-	const sent = afterAlerts([], null, alerts, ["a"], iso(NOW));
-	assert.deepEqual(sent, { told: ["a"], remindedAt: iso(NOW) });
+	const sent = afterAlerts([], {}, alerts, iso(NOW));
+	assert.deepEqual(sent, { told: ["a"], reminded: { a: iso(NOW) } });
 });
 
 test("a told target that wasn't checked this run is not 'back up'", () => {
-	assert.deepEqual(decideAlerts([], ["a"], iso(NOW - 10 * 60_000), NOW, { unknown: ["a"], checked: ["a"] }), []);
+	assert.deepEqual(decideAlerts([], ["a"], {}, NOW, { unknown: ["a"], checked: ["a"] }), []);
 });
 
 test("a told target that is no longer checked at all is reported as such, not as recovered", () => {
-	const a = decideAlerts([], ["a", "gone-1"], iso(NOW - 10 * 60_000), NOW, { checked: ["a", "b"] });
+	const a = decideAlerts([], ["a", "gone-1"], {}, NOW, { checked: ["a", "b"] });
 	assert.deepEqual(a.map((x) => x.kind), ["back"]);
 	assert.deepEqual(a[0].names, ["a", "gone-1"]);
 	assert.match(a[0].body, /^Recovered: a\. No longer checked \(off the live listing list\): gone-1\./);
 	assert.equal(a[0].title, "Home sites back up");
-	const only = decideAlerts([], ["gone-1"], null, NOW, { checked: ["a"] });
+	const only = decideAlerts([], ["gone-1"], {}, NOW, { checked: ["a"] });
 	assert.equal(only[0].title, "Home sites no longer checked");
 	assert.doesNotMatch(only[0].body, /Recovered/);
 });
 
 test("everything recovered and told: the reminder clock resets", () => {
-	const alerts = decideAlerts([], ["a"], iso(NOW - 10 * 60_000), NOW);
-	assert.deepEqual(afterAlerts(["a"], iso(NOW - 10 * 60_000), alerts, [], iso(NOW)), { told: [], remindedAt: null });
+	const alerts = decideAlerts([], ["a"], { a: iso(NOW - 10 * 60_000) }, NOW);
+	assert.deepEqual(afterAlerts(["a"], { a: iso(NOW - 10 * 60_000) }, alerts, iso(NOW)), { told: [], reminded: {} });
+});
+
+const only = (...names: string[]) => (n: string) => names.includes(n);
+
+test("after a target's first day down, its reminder is daily; a newer outage keeps its own hourly clock", () => {
+	const since = { old: iso(NOW - 30 * FIRST_DAY_MS), fresh: iso(NOW - 3 * REMIND_EVERY_MS) };
+	const hourAgo = iso(NOW - REMIND_EVERY_MS);
+	const a = decideAlerts(["old", "fresh"], ["old", "fresh"], { old: hourAgo, fresh: hourAgo }, NOW, { since });
+	assert.deepEqual(a.map((x) => [x.kind, x.names]), [["still", ["fresh"]]]);
+	const b = decideAlerts(["old"], ["old"], { old: iso(NOW - REMIND_LATER_MS) }, NOW, { since });
+	assert.deepEqual(b.map((x) => x.names), [["old"]]);
+});
+
+test("urgent targets get a message of their own; at most MAX_ALERTS_PER_RUN in a run", () => {
+	const a = decideAlerts(["site", "x", "y"], ["y", "z", "crm"], {}, NOW, { urgent: only("site", "crm") });
+	assert.deepEqual(a.map((x) => [x.kind, x.urgent, x.names]), [["down", true, ["site"]], ["down", false, ["x"]], ["back", true, ["z", "crm"]]]);
+	assert.ok(a.length <= MAX_ALERTS_PER_RUN);
+	const b = decideAlerts(["site", "x"], ["x"], {}, NOW, { urgent: only("site") });
+	assert.deepEqual(b.map((x) => [x.kind, x.urgent]), [["down", true], ["still", false]]);
+});
+
+test("quiet: no down alert or reminder, but a recovery the phone is waiting for is still told", () => {
+	assert.deepEqual(decideAlerts(["q"], [], {}, NOW, { quiet: only("q") }), []);
+	assert.deepEqual(decideAlerts(["q"], ["q"], {}, NOW, { quiet: only("q") }), []);
+	assert.deepEqual(decideAlerts(["q", "x"], [], {}, NOW, { quiet: only("q") })[0].names, ["x"]);
+	assert.deepEqual(decideAlerts([], ["q"], {}, NOW, { quiet: only("q") }).map((x) => x.kind), ["back"]);
+	assert.deepEqual(decideAlerts([], [], {}, NOW, { quiet: only("q") }), [], "went down and came back unseen: silence");
+	assert.deepEqual(decideAlerts(["q"], [], {}, NOW).map((x) => x.kind), ["down"], "still down when the quiet time ends");
+});
+
+test("a state from before per-target clocks keeps its last reminder time", () => {
+	assert.deepEqual(remindedFrom({ told: ["a", "b"], remindedAt: iso(NOW) }), { a: iso(NOW), b: iso(NOW) });
+	assert.deepEqual(remindedFrom({ told: ["a"], remindedAt: null }), {});
+	assert.deepEqual(remindedFrom(null), {});
+});
+
+test("rules: quiet ends at midnight Phoenix on its date; a line without a real date never silences anything", () => {
+	const r = parseRules("# c\nurgent site\nurgent listings\nquiet q 2027-01-20 why\r\nquiet w\nquiet e soon\nquiet m 2027-13-45 x\nloud z\n");
+	const none = new Set<string>();
+	assert.deepEqual(r.bad, ["quiet w", "quiet e soon", "quiet m 2027-13-45 x", "loud z"]);
+	assert.equal(isQuiet(r, "q", none, Date.parse("2027-01-20T06:59:59Z")), true);
+	assert.equal(isQuiet(r, "q", none, Date.parse("2027-01-20T07:00:00Z")), false);
+	assert.equal(isQuiet(r, "w", none, 0), false);
+	assert.equal(isUrgent(r, "site", none), true);
+	assert.equal(isUrgent(r, "live-listings", none), true);
+	assert.equal(isUrgent(r, "1-a-st", new Set(["1-a-st"])), true);
+	assert.equal(isUrgent(r, "other", none), false);
+});
+
+test("rules.txt: every line is readable and names a real target", () => {
+	const read = (f: string) => readFileSync(new URL(`../../${f}`, import.meta.url), "utf8");
+	const r = parseRules(read("rules.txt"));
+	const names = new Set(["listings", ...parseTargets(read("targets.txt")).map((t) => t.name)]);
+	assert.deepEqual(r.bad, []);
+	for (const n of [...r.urgent, ...r.quiet.keys()]) assert.ok(names.has(n), n);
+	assert.ok(r.urgent.has("tucsonexperts") && r.urgent.has("hearth-crm") && r.urgent.has("listings"));
 });
 
 test("comp-helper: its real healthz answer (2026-10-24) passes, a false storageOk or jobsOk does not", () => {

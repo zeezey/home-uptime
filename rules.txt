@@ -1,0 +1,11 @@
+# How loudly a target is alerted on (targets.txt says what is checked; this says what to do about it).
+#
+#   urgent <name>                        its alerts ping everyone, on the urgent Discord channel when one is set
+#   quiet  <name> <YYYY-MM-DD> <why>     a known problem: no down alerts or reminders until that date (Phoenix time)
+#
+# <name> is a targets.txt name, a listing's slug, or `listings` (every live listing and the listing list itself).
+# A quiet line ends by itself, so a forgotten one can't hide a target for ever.
+urgent tucsonexperts
+urgent hearth-crm
+urgent listings
+quiet  options-desk 2027-01-20 Cboe, its data source, has blocked it since 2026-11-20

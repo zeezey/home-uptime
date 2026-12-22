@@ -46,6 +46,13 @@ The run is `worker/src/run.ts`; `index.ts` only wires it to the runtime.
 - **Bot Fight Mode does not challenge a Worker's fetch** (measured: 200 with the real page on every target), so it
   checks through Cloudflare, and a dead house shows up as Cloudflare's 52x. `cache: "no-store"` keeps an edge copy
   from answering for a dead origin.
+- **How loud (`rules.txt`, since 2026-12-21):** `urgent <name>` targets get a message of their own that pings
+  `@everyone`, on the Discord channel in the optional secret `URGENT_DISCORD_WEBHOOK` (the usual channel without it).
+  `quiet <name> <date> <why>` is a known problem: no down alerts or reminders until that date, and it no longer fails the
+  Healthchecks ping. Reminders are hourly on a target's first day down, then daily, each target on its own clock.
+  Why: options-desk, down since 2026-11-20, sent an hourly reminder for a month and kept Healthchecks failing, so
+  tucsonexperts.com going down on 2026-12-21 changed nothing there and sent no new email. **Healthchecks still emails
+  only once while anything that isn't quiet is down.** A change to `rules.txt` needs a Worker deploy (it is inlined).
 - **Alert channels, in order:** ntfy (secret `ALERT_WEBHOOK`, the launcher's `LAUNCHER_ALERT_WEBHOOK`), then
   Discord (secret `DISCORD_WEBHOOK`) if ntfy refuses. **Anonymous ntfy.sh refuses Workers**: its daily quota is per
   IP and Workers share Cloudflare's IPs (`429 daily message quota reached`, 0 of 8 accepted). Fix it with an ntfy.sh
@@ -78,7 +85,8 @@ Scheduled every 10 minutes (GitHub runs it far less often):
   get challenged, and all look down). A target Cloudflare challenges (`403` + `cf-mitigated: challenge` —
   tucsonexperts.com itself, from GitHub) is unknown too. An unknown target keeps its last state: no alert either way;
 - sends a phone alert (ntfy) when something **goes down**, again **hourly** while
-  it stays down, and once when it **comes back**;
+  it stays down, and once when it **comes back**; `quiet` targets in `rules.txt` are left alone (`urgent` is the
+  Worker's only);
 - keeps the current down-list in `status.txt` (committed only on a change).
 
 The alert address is the repo secret `ALERT_WEBHOOK`; it is never in the code.

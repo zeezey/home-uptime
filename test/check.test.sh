@@ -86,8 +86,9 @@ rm -rf "$box"
 # Runs the "Alert and record" step's script from `touch status.txt` to the status.txt write, with the fake curl.
 step=$(awk '/touch status.txt unknown.txt/ {on=1} on {print} /-o status.txt/ {exit}' "$repo/.github/workflows/uptime.yml" | sed -E 's/^ {10}//')
 expect "the workflow has the alert step" grep -q 'sort -u told.txt -o status.txt' <<<"$step"
-alert_run() { # <ntfy answers: up|refuses> <was> <down now>: prints status.txt afterwards
+alert_run() { # <ntfy answers: up|refuses> <was> <down now> [rules.txt line]: prints status.txt afterwards
   local b; b=$(mktemp -d)
+  [[ -n "${4:-}" ]] && printf '%s\n' "$4" > "$b/rules.txt"
   mkdir -p "$b/web"
   [[ $1 == up ]] && printf '200\n\n' > "$b/web/ntfy.example"
   printf '%s' "$2" | tr ' ' '\n' | sed '/^$/d' > "$b/status.txt"
@@ -100,6 +101,9 @@ alert_run() { # <ntfy answers: up|refuses> <was> <down now>: prints status.txt a
 expect "alerts delivered: status.txt is the new down-list" test "$(alert_run up 'a-1 shop' 'c-3 shop')" = "c-3 shop"
 expect "DOWN alert refused: the new one is not recorded (re-sent next run)" test "$(alert_run refuses 'shop' 'c-3 shop')" = "shop"
 expect "back-up alert refused: the recovered one stays recorded (re-sent next run)" test "$(alert_run refuses 'a-1 shop' 'shop')" = "a-1 shop"
+expect "quiet: a target that goes down is not reported" test "$(alert_run up 'shop' 'c-3 shop' 'quiet c-3 2999-01-01 known')" = "shop"
+expect "quiet: one already reported stays as it was, not 'back up'" test "$(alert_run up 'c-3 shop' 'c-3 shop' 'quiet c-3 2999-01-01 known')" = "c-3 shop"
+expect "quiet: over once its date has passed" test "$(alert_run up 'shop' 'c-3 shop' 'quiet c-3 2020-01-01 known')" = "c-3 shop"
 
 echo
 if [[ $fails -gt 0 ]]; then echo "$fails failed"; exit 1; fi
